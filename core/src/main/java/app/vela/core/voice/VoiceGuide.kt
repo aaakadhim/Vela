@@ -27,7 +27,7 @@ data class VoiceEngine(val packageName: String, val label: String)
 @Singleton
 class VoiceGuide @Inject constructor(
     @ApplicationContext private val context: Context,
-) : TextToSpeech.OnInitListener {
+) : TextToSpeech.OnInitListener, AudioManager.OnAudioFocusChangeListener {
 
     private var tts: TextToSpeech? = null
 
@@ -99,7 +99,14 @@ class VoiceGuide @Inject constructor(
     }
     private var ready = false
     private var currentEngine: String? = null
-    private val pending = ArrayDeque<Pair<String, Boolean>>()
+    private class Readout(val text: String, val current: () -> Boolean, val id: String) {
+        var acquired = false
+        var stopAudio: (() -> Unit)? = null
+    }
+    private data class Prompt(val text: String, val interrupt: Boolean, val readout: Readout? = null)
+    private val pending = ArrayDeque<Prompt>()
+    private var readout: Readout? = null
+    private var readoutId = 0L
 
     // System-TTS FALLBACK for language mismatch: the neural (Piper) voice is a single-language
     // model, so when the nav text is generated in a language it can't speak (the user switched the
@@ -225,6 +232,7 @@ class VoiceGuide @Inject constructor(
     private var activeUtterances = 0
     @Volatile private var focusHeld = false // do we currently hold audio focus? (so a new prompt during
                                             // the release-hold window doesn't needlessly re-request)
+    private var focusGranted = false
     private val focusHandler = android.os.Handler(android.os.Looper.getMainLooper())
     // A line waiting out its focus lead (see afterFocusLead) is dropped by stop(), so a mute
     // pressed during the wait silences it like the line already playing.
@@ -235,19 +243,17 @@ class VoiceGuide @Inject constructor(
     private val abandonFocusRunnable = Runnable {
         synchronized(focusLock) { if (activeUtterances == 0) abandonFocus() }
     }
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+    @Synchronized override fun onAudioFocusChange(change: Int) {
         // A phone call / VOIP taking focus must SILENCE guidance — the old request had no
         // listener at all, so Vela kept announcing turns over ringing and active calls. The
         // next scheduled prompt re-fires naturally once the call releases focus.
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            readout = null
+            pending.removeAll { it.readout != null }
             lead.stop()
             tts?.stop()
             neural?.stop()
-            focusHandler.removeCallbacks(abandonFocusRunnable)
-            synchronized(focusLock) {
-                activeUtterances = 0
-                abandonFocus() // inside the lock — atomic with a racing acquire's count+request
-            }
+            releaseAllFocus()
         }
     }
 
@@ -268,7 +274,36 @@ class VoiceGuide @Inject constructor(
      *  2026-09-19, "pause music a little early"). A fresh grant means nothing of ours is
      *  speaking, so nothing waits on an interrupt behind the delay. A [stop] (a mute) during the
      *  wait drops the line; its focus was already given back by [releaseAllFocus]. */
-    private fun afterFocusLead(fresh: Boolean, go: () -> Unit) = lead.run(fresh, FOCUS_LEAD_MS, go)
+    private fun afterFocusLead(owner: Readout?, stopAudio: () -> Unit, go: () -> Unit): Boolean {
+        val fresh = acquireFocus()
+        if (owner == null) {
+            lead.run(fresh, FOCUS_LEAD_MS, go)
+            return true
+        }
+        owner.acquired = true
+        if (!focusGranted) {
+            // This optional line is the only claimant. Do not leave an ungranted request
+            // in the focus-hold window for the next automatic instruction to reuse.
+            readout = null
+            releaseAllFocus()
+            return false
+        }
+        lead.run(fresh, FOCUS_LEAD_MS) {
+            synchronized(this) {
+                if (readout === owner) {
+                    if (muted || alertsOnly || !owner.current()) finishReadout(owner)
+                    else {
+                        runCatching { onSpoken?.invoke(owner.text) }
+                        if (readout === owner) {
+                            owner.stopAudio = stopAudio
+                            go()
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
 
     private fun releaseFocus() {
         synchronized(focusLock) {
@@ -294,7 +329,8 @@ class VoiceGuide @Inject constructor(
     /** Initialize, or **re-initialize** if [enginePackage] differs from the engine
      *  currently loaded — so picking a different engine in Settings actually takes
      *  effect (the old idempotent guard ignored later picks). */
-    fun init(enginePackage: String? = null) {
+    @Synchronized fun init(enginePackage: String? = null) {
+        if (currentEngine != enginePackage && ready) readout?.let { cancelReadout(it.current) }
         // One of Vela's own in-process neural voices (vela.piper) — no Android TextToSpeech
         // involved. The right synth is wired into [neural] by MapViewModel first. Do NOT shut the
         // system `tts` down here — it stays as the fallback for languages the neural voice can't
@@ -331,14 +367,12 @@ class VoiceGuide @Inject constructor(
             override fun onStart(utteranceId: String?) {}
             // The lead-in silence before a line (issue #802) has no focus of its own: its
             // callbacks are skipped, so focus follows the words.
-            override fun onDone(utteranceId: String?) { if (!isLead(utteranceId)) releaseFocus() }
+            override fun onDone(utteranceId: String?) { finishSystemLine(utteranceId) }
             // QUEUE_FLUSH fires onStop (not onDone) for the flushed utterance — without this
             // override every interrupt stranded a refcount and focus never released.
-            override fun onStop(utteranceId: String?, interrupted: Boolean) { if (!isLead(utteranceId)) releaseFocus() }
+            override fun onStop(utteranceId: String?, interrupted: Boolean) { finishSystemLine(utteranceId) }
             @Deprecated("deprecated") override fun onError(utteranceId: String?) {
-                if (isLead(utteranceId)) return
-                working = false // the engine accepted text but couldn't synthesize it
-                releaseFocus()
+                finishSystemLine(utteranceId, failed = true)
             }
         })
     }
@@ -347,13 +381,14 @@ class VoiceGuide @Inject constructor(
      *  only true test on their hardware — we can't hear it for them). */
     fun test() = speak(app.vela.core.i18n.NavStringsRegistry.current().voiceTest(), interrupt = true, ignoreMute = true)
 
-    override fun onInit(status: Int) {
+    @Synchronized override fun onInit(status: Int) {
         val t = tts
         if (status != TextToSpeech.SUCCESS || t == null) {
             systemReady = false
             systemInitFailed = true
             if (!useNeural) working = false // the PRIMARY engine failed to start
             pending.clear() // nothing can speak the backlog — drop it instead of replaying it on a later init
+            readout?.takeIf { !it.acquired }?.let(::finishReadout)
             if (useNeural) langUnavailable?.invoke(targetLang()) // fallback engine dead → "download a <lang> voice"
             return
         }
@@ -390,7 +425,7 @@ class VoiceGuide @Inject constructor(
     private fun drainPendingLatest() {
         val last = pending.lastOrNull()
         pending.clear()
-        last?.let { (text, interrupt) -> speakNow(text, interrupt) }
+        last?.let { speakNow(it.text, it.interrupt, it.readout) }
     }
 
     /** The engine's default voice, which is the one chosen in its own settings, when it speaks
@@ -473,21 +508,62 @@ class VoiceGuide @Inject constructor(
     @Volatile private var openerToken = 0
     private val OPENER_MAX_WAIT_MS = 2500L // cap the nav-start opener's wait for its romanized road name
 
-    fun speak(text: String, interrupt: Boolean = false, ignoreMute: Boolean = false) {
+    @Synchronized fun speak(text: String, interrupt: Boolean = false, ignoreMute: Boolean = false) {
         if (muted && !ignoreMute) {
             runCatching { onMuted?.invoke(text) }
             return
         }
+        readout?.let { cancelReadout(it.current) }
         // The line itself, only when a developer asks (adb shell setprop log.tag.VelaSpeak DEBUG):
         // it names stops and streets, which no log carries otherwise.
         runCatching { if (android.util.Log.isLoggable("VelaSpeak", android.util.Log.DEBUG)) android.util.Log.d("VelaSpeak", text) }
         runCatching { onSpoken?.invoke(text) }
         runCatching { onPromptAlert?.invoke() }
         if (!ready) {
-            pending.addLast(text to interrupt)
+            pending.addLast(Prompt(text, interrupt))
             return
         }
         speakNow(text, interrupt)
+    }
+
+    /** A user-requested line yields to guidance, including while the voice or its focus lead is waiting. */
+    @Synchronized fun readInstruction(text: String, whileCurrent: () -> Boolean): Boolean {
+        if (text.isBlank() || muted || alertsOnly || !whileCurrent() || readout != null || pending.isNotEmpty() ||
+            synchronized(focusLock) { activeUtterances != 0 }) return false
+        if (!ready && systemInitFailed) return false
+        val owner = Readout(text, whileCurrent, "$READOUT_ID${++readoutId}")
+        readout = owner
+        if (ready) return speakNow(text, false, owner)
+        pending.addLast(Prompt(text, false, owner))
+        return true
+    }
+
+    @Synchronized fun cancelReadout(whileCurrent: () -> Boolean) {
+        val owner = readout?.takeIf { it.current === whileCurrent } ?: return
+        pending.removeAll { it.readout === owner }
+        finishReadout(owner)
+        owner.stopAudio?.invoke()
+    }
+
+    @Synchronized private fun finishReadout(owner: Readout) {
+        if (readout !== owner) return
+        readout = null
+        if (owner.acquired) releaseFocus()
+    }
+
+    private fun finishSystemLine(id: String?, failed: Boolean = false) {
+        if (isLead(id)) return
+        if (id?.startsWith(READOUT_ID) == true) {
+            synchronized(this) {
+                readout?.takeIf { it.id == id }?.let {
+                    if (failed) working = false
+                    finishReadout(it)
+                }
+            }
+        } else {
+            if (failed) working = false
+            releaseFocus()
+        }
     }
 
     /** Get [text] ready to speak ahead of time (the drive's opener, prepared while the route preview
@@ -551,7 +627,11 @@ class VoiceGuide @Inject constructor(
         Character.isLetter(it) && Character.UnicodeScript.of(it.code) != Character.UnicodeScript.LATIN
     }
 
-    private fun speakNow(text: String, interrupt: Boolean) {
+    private fun speakNow(text: String, interrupt: Boolean, owner: Readout? = null): Boolean {
+        if (owner != null && (readout !== owner || muted || alertsOnly || !owner.current())) {
+            finishReadout(owner)
+            return false
+        }
         val t = targetLang()
         val n = neural
         // Use the neural voice ONLY when it can actually speak the target language. A single-
@@ -565,26 +645,30 @@ class VoiceGuide @Inject constructor(
             // any interrupt special-casing. Do NOT reset the count here: the interrupted
             // utterance's own onDone is still in flight and a reset would double-count it,
             // abandoning focus while the interrupting prompt speaks.
-            val fresh = acquireFocus()
             // Romanize any foreign-script name for this (Latin) neural voice so it isn't dropped
             // (issue #184); the on-screen banner keeps the real local-script name.
             val spoken = forSpeech(SpokenScript.forVoice(text, n.voiceLanguage ?: t, roadNameLatin))
-            afterFocusLead(fresh) { n.speak(spoken, interrupt) { releaseFocus() } }
-            return
+            return afterFocusLead(owner, n::stop) {
+                n.speak(spoken, interrupt) { if (owner == null) releaseFocus() else finishReadout(owner) }
+            }
         }
-        speakViaSystem(text, interrupt, t)
+        return speakViaSystem(text, interrupt, t, owner)
     }
 
     /** Speak through Android TextToSpeech in language [t] — the user's chosen system engine, or a
      *  lazily-created default engine when the neural voice can't cover [t]. If the system TTS has no
      *  voice for [t] either, stay SILENT (never read [t]'s text with a non-[t] voice) and surface the
      *  download hint. */
-    private fun speakViaSystem(text: String, interrupt: Boolean, t: String) {
+    private fun speakViaSystem(text: String, interrupt: Boolean, t: String, owner: Readout?): Boolean {
         val engine = tts ?: run { ensureSystemTts(); null }
         if (engine == null || !systemReady) {
-            if (systemInitFailed) langUnavailable?.invoke(t) // init already failed — don't queue into a void forever
-            else pending.addLast(text to interrupt) // drained by onInit once the fallback engine is ready
-            return
+            if (systemInitFailed) {
+                owner?.let(::finishReadout)
+                langUnavailable?.invoke(t)
+                return false
+            }
+            pending.addLast(Prompt(text, interrupt, owner))
+            return true
         }
         if (t != lastSystemLang) {
             // The voice picked in the engine's own settings, when it speaks [t]: kept as it is
@@ -597,8 +681,9 @@ class VoiceGuide @Inject constructor(
                 val avail = runCatching { engine.setLanguage(Locale(t)) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
                 if (avail < TextToSpeech.LANG_AVAILABLE) {
                     working = false
+                    owner?.let(::finishReadout)
                     langUnavailable?.invoke(t) // "download a <language> voice": never read it with the wrong one
-                    return
+                    return false
                 }
                 selectBestVoice(engine, Locale(t))
             }
@@ -609,11 +694,10 @@ class VoiceGuide @Inject constructor(
         }
         // A FLUSH stops the current utterance + drops the queue; their onStop callbacks
         // decrement, so just acquire for the new utterance.
-        val fresh = acquireFocus()
-        afterFocusLead(fresh) { speakViaSystemNow(engine, text, interrupt, t) }
+        return afterFocusLead(owner, { engine.stop() }) { speakViaSystemNow(engine, text, interrupt, t, owner) }
     }
 
-    private fun speakViaSystemNow(engine: TextToSpeech, text: String, interrupt: Boolean, t: String) {
+    private fun speakViaSystemNow(engine: TextToSpeech, text: String, interrupt: Boolean, t: String, owner: Readout?) {
         val mode = if (interrupt) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
         val setting = volume
         val session = boostSessionFor(setting)
@@ -628,12 +712,12 @@ class VoiceGuide @Inject constructor(
         // Bluetooth head unit above all, dropped the first syllables. Longer on Bluetooth
         // ([SpeechLeadIn]); the neural voice does the same in its player.
         engine.playSilentUtterance(SpeechLeadIn.ms(context), mode, "$LEAD_ID${text.hashCode()}")
-        val result = engine.speak(forSpeech(SpokenScript.forVoice(text, t, roadNameLatin)), TextToSpeech.QUEUE_ADD, params, "vela-${text.hashCode()}")
+        val result = engine.speak(forSpeech(SpokenScript.forVoice(text, t, roadNameLatin)), TextToSpeech.QUEUE_ADD, params, owner?.id ?: "vela-${text.hashCode()}")
         if (result == TextToSpeech.ERROR) {
             // The utterance was never enqueued, so NONE of the onDone/onStop/onError callbacks that
             // release focus will ever fire for it — roll back the acquire here or music stays ducked
             // forever (audit 2026-07-06). Also surface the dead engine like the onError path does.
-            releaseFocus()
+            if (owner == null) releaseFocus() else finishReadout(owner)
             working = false
         }
     }
@@ -655,7 +739,8 @@ class VoiceGuide @Inject constructor(
     private fun forSpeech(text: String): String =
         app.vela.core.i18n.NavStringsRegistry.current().expandForSpeech(text)
 
-    fun stop() {
+    @Synchronized fun stop() {
+        readout = null
         openerToken++ // cancel any deferred nav-start opener still waiting for its road name
         lead.stop() // and any line still waiting out its focus lead
         tts?.stop()
@@ -666,7 +751,9 @@ class VoiceGuide @Inject constructor(
         releaseAllFocus()
     }
 
-    fun shutdown() {
+    @Synchronized fun shutdown() {
+        readout = null
+        pending.removeAll { it.readout != null }
         lead.stop()
         tts?.shutdown()
         tts = null
@@ -700,17 +787,20 @@ class VoiceGuide @Inject constructor(
                 .build()
             AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                 .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener(focusListener, focusHandler)
+                .setOnAudioFocusChangeListener(this, focusHandler)
                 .build()
                 .also { focusRequest = it }
         }
         // Track whether we actually got focus — a FAILED request means the media app never ducked
         // (Vela used to speak over full-volume audio and never know); GRANTED or DELAYED both hold.
-        focusHeld = am.requestAudioFocus(req) != AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        val result = am.requestAudioFocus(req)
+        focusHeld = result != AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        focusGranted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun abandonFocus() {
         focusHeld = false
+        focusGranted = false
         val am = audioManager ?: return
         focusRequest?.let { am.abandonAudioFocusRequest(it) }
         focusRequest = null
@@ -723,6 +813,7 @@ class VoiceGuide @Inject constructor(
         // Lead between a FRESH focus grant and the first sample, so a pausing player has stopped.
         const val FOCUS_LEAD_MS = 350L
         const val LEAD_ID = "vela-lead-"
+        const val READOUT_ID = "vela-readout-"
         private fun isLead(utteranceId: String?) = utteranceId?.startsWith(LEAD_ID) == true
     }
 }

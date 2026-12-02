@@ -48,6 +48,16 @@ class UpcomingTurnsTest {
         }
     }
 
+    @Test fun `details refer only to the current row on the original live route`() {
+        val window = UpcomingTurns.open(drive, 3)!!
+        assertEquals(maneuvers[1], window.liveTurn(drive, 0))
+        for (selected in listOf(-1, 1, 2)) assertNull(window.liveTurn(drive, selected))
+        for (s in listOf(drive.copy(route = route.copy()), drive.copy(nav = drive.nav.copy(stepIndex = 2)),
+            drive.copy(paused = true), drive.copy(nav = drive.nav.copy(offRoute = true)), drive.copy(arrived = true), NavSession.State())) {
+            assertNull(window.liveTurn(s, 0))
+        }
+    }
+
     @Test fun `selected junctions hold the posted approach angle unless north is locked`() {
         val angle = TurnPreviewBearing()
         angle.posted(drive, 176.5)

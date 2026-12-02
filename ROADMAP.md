@@ -272,6 +272,8 @@ off the list when it has been.
 
 - The upcoming-turn list in the car's route overview (SPEC 10.6): check a selection and the
   return to guidance on a projected head unit during a drive.
+- The live turn's details and optional spoken readout from that list: check the display and
+  audio interruptions on a projected head unit.
 - A town turn 200 m or more after another has its own line with its distance instead of a "then"
   on the turn before it, a line that is both the far and the near one keeps its distance, 800 to
   1,150 feet is said in feet, and a destination 5 m or more off the line has a side (SPEC 4.6,

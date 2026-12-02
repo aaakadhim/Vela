@@ -7617,6 +7617,18 @@ the same `:core` singletons as the phone (`CarDeps`).
   or without a matching heading-up frame. The trip sent to the cluster and the guidance voice
   keep the live step. Back, recenter or the overview toggle restores live follow. Advancing a
   step, replacing the route, going off route, pausing or ending the drive closes the list.
+- With the live row selected and room for one pane row, "Details" opens the "Next turn details"
+  pane. It keeps the drive actions and map controls. Its single row shows the action,
+  distance and target when known, plus any turn restriction warning. A short action of up to
+  48 characters takes precedence over the localized maneuver type. The host can truncate a
+  long target. An ordinary "Hear full instruction" action appears only for nonblank source
+  text. It reads the warning first when present. No other selected row offers a readout.
+  Opening the pane is silent. Taps within 1 s of the last accepted tap are ignored. The readout
+  respects the selected voice, mute and Alerts only. It can wait for voice initialization or
+  the focus lead, but never interrupts guidance or speaks without granted focus. Leaving the
+  pane, losing focus, or changing the live route or step cancels it. A new guidance line wins.
+  Back returns to the list; recenter and overview restore live follow. Both screens use the
+  host's ordinary actions and driving restrictions.
 - `CarBridge` carries the phone controller's spoken alerts (cameras, speeding, closing soon) to a
   `CarToast`, and the route's lights, stop signs and speed cameras to the renderer. A drive
   started with the phone UI closed has no controller and gets neither.

@@ -1004,6 +1004,13 @@
     <string name="car_map_reloading">Loading the map</string>
     <string name="car_upcoming_turns">Upcoming turns</string>
     <string name="car_turns">Turns</string>
+    <string name="car_turn_details_action">Details</string>
+    <string name="car_next_turn_details">Next turn details</string>
+    <string name="car_next_maneuver">Next maneuver</string>
+    <string name="car_no_current_turn">No current turn</string>
+    <string name="car_hear_instruction">Hear full instruction</string>
+    <string name="car_guidance_muted">Spoken directions are muted</string>
+    <string name="car_voice_busy">Voice unavailable or busy. Try again.</string>
     <string name="car_numbered_turn">%1$d. %2$s</string>
     <string name="car_turn_number">Step %1$d</string>
     <string name="car_end">End</string>

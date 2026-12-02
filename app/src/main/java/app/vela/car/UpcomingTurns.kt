@@ -27,6 +27,9 @@ internal class UpcomingTurns private constructor(
     fun isCurrent(s: NavSession.State): Boolean =
         s.route === route && s.nav.stepIndex == first && available(s)
 
+    fun liveTurn(s: NavSession.State, selected: Int): Maneuver? =
+        turns.firstOrNull()?.takeIf { selected == 0 && isCurrent(s) }
+
     companion object {
         fun available(s: NavSession.State): Boolean = s.navigating && !s.arrived && !s.paused && !s.nav.offRoute
 
@@ -94,9 +97,11 @@ internal fun numberedTurnRow(step: Step, numbered: String, fallback: String, war
 
 @RequiresCarApi(5)
 internal fun upcomingTurnsTemplate(title: String, rows: ItemList, actions: ActionStrip, mapActions: ActionStrip): MapTemplate =
+    turnMap(title, actions, mapActions).setItemList(rows).build()
+
+@RequiresCarApi(5)
+internal fun turnMap(title: String, actions: ActionStrip, mapActions: ActionStrip): MapTemplate.Builder =
     MapTemplate.Builder()
         .setHeader(Header.Builder().setStartHeaderAction(Action.BACK).setTitle(title).build())
-        .setItemList(rows)
         .setActionStrip(actions)
         .setMapController(MapController.Builder().setMapActionStrip(mapActions).build())
-        .build()

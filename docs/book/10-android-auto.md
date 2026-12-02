@@ -207,6 +207,9 @@ holds it until you press it again or recenter.
 On a host that supports it, open the route overview and choose "Turns". Tap a row under "Upcoming turns" to
 see its junction marked with the same number on the map. The whole route is north up; the
 junction keeps the angle you approached it from in the driving view. Back follows the car again.
+With the first row selected, "Details" shows the live maneuver. Choose "Hear full
+instruction" to hear more than the screen can fit. No speech starts when the pane opens.
+Back returns to the list; recenter follows the car.
 The host provides the controls; it does not report swipes on the banner to Vela.
 
 [SPEC section 10.6](../../SPEC.md) lists the rest of the car constants.
